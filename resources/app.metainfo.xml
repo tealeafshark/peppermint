@@ -67,6 +67,15 @@
     <keyword>Visualizer</keyword>
   </keywords>
   <releases>
+    <release version="0.3.2" date="2026-11-30">
+      <description>
+        <p>Bulletproof audio decoding with automatic FFmpeg fallback for AAC .m4a recordings.</p>
+        <ul>
+          <li>Hardened Peppermint's background audio thread and sample readers against Symphonia decoder panics so corrupt or unusual audio files never freeze playback.</li>
+          <li>Added an automatic seekable FFmpeg PCM fallback decoder for AAC .m4a recordings and edge-case streams.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-11-27">
       <description>
         <p>Standalone botanical app icon and Flathub packaging polish.</p>

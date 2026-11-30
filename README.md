@@ -9,7 +9,7 @@ A fast, native local music player for the **COSMIC Desktop**, built in Rust with
 Download the latest `.flatpak` bundle from [**GitHub Releases**](https://github.com/tealeafshark/peppermint/releases/latest) and install it:
 
 ```bash
-flatpak install --user peppermint-0.3.1-x86_64.flatpak
+flatpak install --user peppermint-0.3.2-x86_64.flatpak
 ```
 
 Then launch **Peppermint** from the COSMIC app launcher, or run:

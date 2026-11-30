@@ -15,8 +15,10 @@ use rodio::source::SeekError;
 use rodio::{Decoder, OutputStream, Sink, Source};
 use std::f32::consts::FRAC_PI_2;
 use std::fs::File;
-use std::io::BufReader;
-use std::path::PathBuf;
+use std::io::{BufReader, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -287,23 +289,192 @@ fn set_error(telemetry: &SharedTelemetry, err: Option<String>) {
     }
 }
 
+/// Streaming PCM fallback decoder via `ffmpeg` for containers/codecs that `symphonia` rejects or panics on
+/// (such as recorded AAC `.m4a` streams).
+struct FfmpegPcmSource {
+    path: PathBuf,
+    duration_secs: Option<f64>,
+    child: Option<Child>,
+    reader: Option<BufReader<ChildStdout>>,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof_reached: bool,
+}
+
+impl FfmpegPcmSource {
+    fn open(path: &Path, duration_hint_secs: u64) -> Result<(Self, u64), String> {
+        let mut src = Self {
+            path: path.to_path_buf(),
+            duration_secs: (duration_hint_secs > 0).then_some(duration_hint_secs as f64),
+            child: None,
+            reader: None,
+            buf: vec![0u8; 8192],
+            pos: 0,
+            len: 0,
+            eof_reached: false,
+        };
+        src.spawn_at(0.0)?;
+        // Probe that ffmpeg actually produces at least 1 audio frame instead of failing silently
+        if !src.fill_buf() || src.len < 2 {
+            return Err("FFmpeg produced no audio frames".into());
+        }
+        let duration_ms = duration_hint_secs.saturating_mul(1000);
+        Ok((src, duration_ms))
+    }
+
+    fn spawn_at(&mut self, start_secs: f64) -> Result<(), String> {
+        self.kill_child();
+        self.pos = 0;
+        self.len = 0;
+        self.eof_reached = false;
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if start_secs > 0.05 {
+            cmd.args(["-ss", &format!("{start_secs:.2}")]);
+        }
+        cmd.arg("-i").arg(&self.path);
+        cmd.args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn ffmpeg fallback: {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+        self.child = Some(child);
+        self.reader = Some(BufReader::with_capacity(32_768, stdout));
+        Ok(())
+    }
+
+    fn kill_child(&mut self) {
+        self.reader = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn fill_buf(&mut self) -> bool {
+        let Some(ref mut reader) = self.reader else {
+            self.eof_reached = true;
+            return false;
+        };
+        let leftover = self.len.saturating_sub(self.pos);
+        if leftover == 1 {
+            self.buf[0] = self.buf[self.pos];
+        }
+        self.pos = 0;
+        match reader.read(&mut self.buf[leftover..]) {
+            Ok(0) => {
+                self.len = leftover;
+                self.eof_reached = true;
+                self.len >= 2
+            }
+            Ok(n) => {
+                self.len = leftover + n;
+                true
+            }
+            Err(_) => {
+                self.len = 0;
+                self.eof_reached = true;
+                false
+            }
+        }
+    }
+}
+
+impl Iterator for FfmpegPcmSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos + 1 >= self.len {
+            if self.eof_reached {
+                return None;
+            }
+            if !self.fill_buf() && self.pos + 1 >= self.len {
+                return None;
+            }
+        }
+        let lo = self.buf[self.pos];
+        let hi = self.buf[self.pos + 1];
+        self.pos += 2;
+        Some(i16::from_le_bytes([lo, hi]) as f32 / 32_768.0)
+    }
+}
+
+impl Source for FfmpegPcmSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.duration_secs.map(Duration::from_secs_f64)
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.spawn_at(pos.as_secs_f64())
+            .map_err(|_| SeekError::NotSupported {
+                underlying_source: "ffmpeg-fallback",
+            })
+    }
+}
+
+impl Drop for FfmpegPcmSource {
+    fn drop(&mut self) {
+        self.kill_child();
+    }
+}
+
 fn open_decoded_track(
     path: PathBuf,
     duration_hint: u64,
     token: u64,
 ) -> Result<PreloadedTrack, String> {
-    let file = File::open(&path).map_err(|err| format!("Cannot open file: {err}"))?;
-    let decoder = Decoder::new(BufReader::new(file))
-        .map_err(|err| format!("Cannot decode audio: {err}"))?;
-    let duration_ms = decoder
-        .total_duration()
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(duration_hint.saturating_mul(1000));
-    let replay_gain = read_replay_gain(&path);
+    let replay_gain = catch_unwind(AssertUnwindSafe(|| read_replay_gain(&path))).unwrap_or_default();
+
+    let symphonia_attempt = catch_unwind(AssertUnwindSafe(|| -> Result<(BoxedSource, u64), String> {
+        let file = File::open(&path).map_err(|err| format!("Cannot open file: {err}"))?;
+        let decoder = Decoder::new(BufReader::new(file))
+            .map_err(|err| format!("Cannot decode audio: {err}"))?;
+        let duration_ms = decoder
+            .total_duration()
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(duration_hint.saturating_mul(1000));
+        Ok((Box::new(decoder.convert_samples::<f32>()), duration_ms))
+    }));
+
+    let (source, duration_ms) = match symphonia_attempt {
+        Ok(Ok(res)) => res,
+        Ok(Err(sym_err)) => match FfmpegPcmSource::open(&path, duration_hint) {
+            Ok((ff, dur_ms)) => (Box::new(ff) as BoxedSource, dur_ms),
+            Err(_) => return Err(sym_err),
+        },
+        Err(_) => match FfmpegPcmSource::open(&path, duration_hint) {
+            Ok((ff, dur_ms)) => (Box::new(ff) as BoxedSource, dur_ms),
+            Err(ff_err) => {
+                return Err(format!("Audio decoder panicked and fallback failed: {ff_err}"));
+            }
+        },
+    };
+
     Ok(PreloadedTrack {
         token,
         path,
-        source: Box::new(decoder.convert_samples::<f32>()),
+        source,
         duration_ms,
         replay_gain,
     })
@@ -583,19 +754,25 @@ impl UnifiedTrack {
         }
     }
 
+    fn next_src_sample(&mut self) -> Option<f32> {
+        catch_unwind(AssertUnwindSafe(|| self.source.next()))
+            .ok()
+            .flatten()
+    }
+
     fn read_src_frame_mapped(&mut self, dst: &mut [f32]) -> bool {
         let mut raw = [0.0_f32; 8];
         let ch = self.src_ch.min(raw.len());
-        let first = match self.source.next() {
+        let first = match self.next_src_sample() {
             Some(s) => s,
             None => return false,
         };
         raw[0] = first;
         for slot in raw.iter_mut().take(ch).skip(1) {
-            *slot = self.source.next().unwrap_or(0.0);
+            *slot = self.next_src_sample().unwrap_or(0.0);
         }
         for _ in ch..self.src_ch {
-            let _ = self.source.next();
+            let _ = self.next_src_sample();
         }
 
         if self.out_ch == ch {
@@ -618,13 +795,13 @@ impl UnifiedTrack {
     /// Reads one interleaved frame of `self.out_ch` samples into `out`. Returns `false` at EOF.
     fn next_frame(&mut self, out: &mut [f32]) -> bool {
         if self.passthrough {
-            let first = match self.source.next() {
+            let first = match self.next_src_sample() {
                 Some(s) => s,
                 None => return false,
             };
             out[0] = first;
             for slot in out.iter_mut().take(self.out_ch).skip(1) {
-                *slot = self.source.next().unwrap_or(0.0);
+                *slot = self.next_src_sample().unwrap_or(0.0);
             }
             return true;
         }
@@ -1264,5 +1441,46 @@ mod tests {
             telemetry.gapless_advanced_token.load(Ordering::Relaxed),
             77
         );
+    }
+
+    #[test]
+    fn open_decoded_track_handles_corrupt_m4a_without_panicking() {
+        let path = std::env::temp_dir().join("peppermint_corrupt_test.m4a");
+        std::fs::write(&path, b"not a valid m4a atom").expect("write temp file");
+        let res = open_decoded_track(path.clone(), 0, 1);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn open_decoded_track_decodes_rooibos_aac_m4a_cleanly() {
+        let path = std::env::temp_dir().join("peppermint_rooibos_aac_test.m4a");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.4",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg installed");
+        assert!(status.success(), "ffmpeg test clip generation failed");
+
+        let mut loaded = open_decoded_track(path.clone(), 1, 7)
+            .expect("Peppermint should decode Rooibos AAC .m4a cleanly");
+        let sample_count = loaded.source.by_ref().take(4096).count();
+        let _ = std::fs::remove_file(&path);
+        assert!(sample_count > 1024, "expected decoded samples, got {sample_count}");
     }
 }
