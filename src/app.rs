@@ -664,7 +664,13 @@ impl cosmic::Application for PeppermintApp {
             self.lyrics_window_id.is_some(),
         );
 
-        let viz_bg = ui::visualizer::background_canvas(self.viz_mode, &self.viz_state);
+        let viz_bg = ui::visualizer::background_canvas(
+            self.viz_mode,
+            &self.viz_state,
+            self.current_lyrics.as_ref(),
+            (display_pos * 1000.0) as u64,
+            self.current_track.as_ref().map(|t| t.title.as_str()),
+        );
         let viz_pill = ui::visualizer::mode_pill(self.viz_mode);
 
         let stage_alpha = self.settings.stage_opacity;
@@ -1103,7 +1109,7 @@ impl cosmic::Application for PeppermintApp {
                 self.viz_mode = self.viz_mode.cycle();
                 self.show_stage_lyrics = self.viz_mode == VizMode::Lyrics;
                 self.persist();
-                if self.viz_mode == VizMode::Lyrics
+                if matches!(self.viz_mode, VizMode::Lyrics | VizMode::LyricDrift)
                     && self.current_lyrics.is_none()
                     && let Some(ref cur) = self.current_track
                 {

@@ -67,6 +67,16 @@
     <keyword>Visualizer</keyword>
   </keywords>
   <releases>
+    <release version="0.3.3" date="2026-11-30">
+      <description>
+        <p>Five new atmospheric background visualizers replacing Kaleidoscope.</p>
+        <ul>
+          <li>Replaced Kaleidoscope with five new frosted-glass visualizers in the Aurora and Nebula style: Silk Waves, Starlight, Prism Halo, Tide Pool, and Lyric Drift.</li>
+          <li>Added Lyric Drift kinetic typography that smoothly pops in words from synced or plain lyrics with varied fonts, weights, and music-reactive motion.</li>
+          <li>Preserved automatic fallback when loading legacy saved visualizer preferences.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-11-30">
       <description>
         <p>Bulletproof audio decoding with automatic FFmpeg fallback for AAC .m4a recordings.</p>

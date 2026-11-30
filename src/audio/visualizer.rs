@@ -12,9 +12,15 @@ pub const NUM_VIZ_BANDS: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VizMode {
     #[default]
+    #[serde(alias = "Kaleidoscope")]
     AuroraOrbit,
-    Kaleidoscope,
     Nebula,
+    SilkWaves,
+    Starlight,
+    PrismHalo,
+    TidePool,
+    #[serde(alias = "EmberFloat")]
+    LyricDrift,
     Lyrics,
     Off,
 }
@@ -22,9 +28,13 @@ pub enum VizMode {
 impl VizMode {
     pub fn cycle(self) -> Self {
         match self {
-            Self::AuroraOrbit => Self::Kaleidoscope,
-            Self::Kaleidoscope => Self::Nebula,
-            Self::Nebula => Self::Lyrics,
+            Self::AuroraOrbit => Self::Nebula,
+            Self::Nebula => Self::SilkWaves,
+            Self::SilkWaves => Self::Starlight,
+            Self::Starlight => Self::PrismHalo,
+            Self::PrismHalo => Self::TidePool,
+            Self::TidePool => Self::LyricDrift,
+            Self::LyricDrift => Self::Lyrics,
             Self::Lyrics => Self::Off,
             Self::Off => Self::AuroraOrbit,
         }
@@ -33,8 +43,12 @@ impl VizMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::AuroraOrbit => "Aurora",
-            Self::Kaleidoscope => "Kaleidoscope",
             Self::Nebula => "Nebula",
+            Self::SilkWaves => "Silk Waves",
+            Self::Starlight => "Starlight",
+            Self::PrismHalo => "Prism Halo",
+            Self::TidePool => "Tide Pool",
+            Self::LyricDrift => "Lyric Drift",
             Self::Lyrics => "Lyrics",
             Self::Off => "Viz Off",
         }
@@ -367,5 +381,28 @@ mod tests {
 
         assert!(avg(&low_bands[0..6]) > avg(&low_bands[20..32]));
         assert!(avg(&high_bands[20..32]) > avg(&high_bands[0..6]));
+    }
+
+    #[test]
+    fn viz_mode_cycle_visits_all_modes() {
+        let mut mode = VizMode::AuroraOrbit;
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            assert!(!mode.label().is_empty());
+            assert!(!seen.contains(&mode), "duplicate mode in cycle: {mode:?}");
+            seen.push(mode);
+            mode = mode.cycle();
+        }
+        assert_eq!(seen.len(), 9);
+        assert_eq!(mode, VizMode::AuroraOrbit);
+    }
+
+    #[test]
+    fn viz_mode_deserializes_legacy_kaleidoscope() {
+        let parsed: VizMode = serde_json::from_str("\"Kaleidoscope\"").unwrap();
+        assert_eq!(parsed, VizMode::AuroraOrbit);
+
+        let parsed_ember: VizMode = serde_json::from_str("\"EmberFloat\"").unwrap();
+        assert_eq!(parsed_ember, VizMode::LyricDrift);
     }
 }
