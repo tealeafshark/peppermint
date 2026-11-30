@@ -43,6 +43,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/tealeafshark/peppermint.git
-        tag: v0.3.1
-        commit: 44c8727c7cab0d36d0325ae00e6547570d30061c
+        tag: v0.3.2
+        commit: 70e763d8ced3d13d6a7701b887724d63188e585e
       - cargo-sources.json
